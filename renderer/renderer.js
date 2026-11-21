@@ -574,9 +574,29 @@ const FORMATS = {
     mp4: {
         ext: "mp4",
         label: "MP4",
-        // Baseline H.264 first: the profile hardware encoders support most
-        // widely, so it has the best chance of not landing on the CPU.
-        candidates: ["video/mp4;codecs=avc1.42E01E", "video/mp4;codecs=avc1", "video/mp4"]
+        /*
+         * Main profile first, then High.
+         *
+         * Asking for baseline does produce a baseline stream, but WebCodecs
+         * reports no H.264 baseline encoder on this machine at all - neither
+         * hardware nor software - so MediaRecorder falls back to its own
+         * bundled software encoder. That is what held Video Encode at 0% in
+         * Task Manager while the GPU sat idle. Main and High both report
+         * hardware support, and came out smaller at the same bitrate.
+         *
+         * The level digits are advisory: Chromium picks the real level from
+         * the frame size, so asking for 4.0 does not cap the capture (a 720p
+         * recording comes back labelled 3.1). Main is also what stream.js
+         * asks the encoder for, so recording and streaming agree. Baseline
+         * stays last for anything that supports neither.
+         */
+        candidates: [
+            "video/mp4;codecs=avc1.4d0028",
+            "video/mp4;codecs=avc1.640028",
+            "video/mp4;codecs=avc1.42E01E",
+            "video/mp4;codecs=avc1",
+            "video/mp4"
+        ]
     }
 };
 
