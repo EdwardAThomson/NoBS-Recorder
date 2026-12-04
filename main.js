@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, desktopCapturer } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, desktopCapturer, Menu, shell } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -80,7 +80,44 @@ function createWindow() {
     win.loadFile(path.join(__dirname, "renderer", "index.html"));
 }
 
-app.whenReady().then(createWindow);
+// Electron's default menu has an empty Help menu in packaged builds, so the
+// menu is built here: the usual File, Edit, View and Window menus, plus Help.
+const REPO_URL = "https://github.com/EdwardAThomson/NoBS-Recorder";
+
+function buildMenu() {
+    const template = [
+        { role: "fileMenu" },
+        { role: "editMenu" },
+        { role: "viewMenu" },
+        { role: "windowMenu" },
+        {
+            role: "help",
+            submenu: [
+                { label: "NoBS Recorder on GitHub", click: () => shell.openExternal(REPO_URL) },
+                { label: "Report a Problem", click: () => shell.openExternal(`${REPO_URL}/issues`) },
+                { type: "separator" },
+                {
+                    label: "About NoBS Recorder",
+                    click: () => dialog.showMessageBox(mainWindow, {
+                        type: "info",
+                        title: "About NoBS Recorder",
+                        message: `NoBS Recorder ${app.getVersion()}`,
+                        detail: `Window and screen recording, with an optional webcam overlay.\n\n` +
+                            `Electron ${process.versions.electron}\n` +
+                            `Chromium ${process.versions.chrome}\n\n${REPO_URL}`,
+                        buttons: ["OK"]
+                    })
+                }
+            ]
+        }
+    ];
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+app.whenReady().then(() => {
+    buildMenu();
+    createWindow();
+});
 
 app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
