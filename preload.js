@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("api", {
     confirmSilentRecording: (detail) => ipcRenderer.invoke("confirm-silent-recording", { detail }),
     setRecordingState: (recording) => ipcRenderer.send("recording-state", recording),
     onStopAndSave: (cb) => ipcRenderer.on("stop-and-save", () => cb()),
+    // Stop sent from the main process, when the window may be blank (main.js, GPU crash).
+    onStopRecording: (cb) => ipcRenderer.on("stop-recording", () => cb()),
     readyToClose: () => ipcRenderer.send("ready-to-close"),
     chooseImage: () => ipcRenderer.invoke("choose-image"),
     writeFile: (args) => ipcRenderer.invoke("write-file", args),

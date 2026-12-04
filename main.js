@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, desktopCapturer, Menu, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, desktopCapturer, Menu, shell, crashReporter } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -21,6 +21,18 @@ app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 // so a 32-minute take made with NoBS minimised came out at exactly 1 fps.
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+
+// When the window crashes or hangs, the reason goes in incidents.log next to
+// settings.json, and Chromium's crash dumps stay in the Crashpad folder there.
+// Nothing is uploaded.
+crashReporter.start({ uploadToServer: false });
+const INCIDENT_LOG = path.join(app.getPath("userData"), "incidents.log");
+
+function logIncident(message) {
+    const line = `${new Date().toISOString()}  v${app.getVersion()}  ${message}\n`;
+    console.error("Incident:", message);
+    try { fs.appendFileSync(INCIDENT_LOG, line); } catch { /* nowhere better to put it */ }
+}
 
 let mainWindow = null;
 // Mirrors the renderer's recorder state so the close handler, which cannot wait
@@ -77,6 +89,55 @@ function createWindow() {
         mainWindow = null;
     });
 
+    // The page has crashed: the window goes blank and Stop can't be pressed.
+    // Finish the take from here, say where it went and why, and offer a reload.
+    win.webContents.on("render-process-gone", async (_e, details) => {
+        if (details.reason === "clean-exit") return;
+        logIncident(`window crashed: ${details.reason}, exit code ${details.exitCode}`);
+        stopPublisher();
+        isRecording = false;
+        const saved = await rescueTakes();
+        if (win.isDestroyed()) return;
+        const { response } = await dialog.showMessageBox(win, {
+            type: "error",
+            title: "NoBS Recorder crashed",
+            message: saved.length ? "The window crashed. Your recording was saved." : "The window crashed.",
+            detail: (saved.length ? saved.join("\n") + "\n\n" : "") +
+                `Reason: ${details.reason} (exit code ${details.exitCode}).\nLogged in ${INCIDENT_LOG}`,
+            buttons: ["Reload", "Close NoBS"],
+            defaultId: 0,
+            cancelId: 0
+        });
+        if (win.isDestroyed()) return;
+        if (response === 0) win.webContents.reload();
+        else { closeApproved = true; win.close(); }
+    });
+
+    // The page is stuck: the window freezes or goes white. Offer to cut the take
+    // short rather than wait. Crashing the page on purpose hands it to the
+    // handler above, which saves the take.
+    let hangDialogOpen = false;
+    win.on("unresponsive", async () => {
+        logIncident("window stopped responding");
+        if (hangDialogOpen || !isRecording) return;
+        hangDialogOpen = true;
+        const { response } = await dialog.showMessageBox(win, {
+            type: "warning",
+            title: "NoBS Recorder is not responding",
+            message: "The window has stopped responding during a recording.",
+            detail: "Wait to see if it recovers, or save what has been recorded so far and reload.",
+            buttons: ["Wait", "Save and reload"],
+            defaultId: 0,
+            cancelId: 0
+        });
+        hangDialogOpen = false;
+        if (response === 1 && !win.isDestroyed()) {
+            logIncident("chose to save and reload while unresponsive");
+            win.webContents.forcefullyCrashRenderer();
+        }
+    });
+    win.on("responsive", () => logIncident("window responding again"));
+
     win.loadFile(path.join(__dirname, "renderer", "index.html"));
 }
 
@@ -95,6 +156,7 @@ function buildMenu() {
             submenu: [
                 { label: "NoBS Recorder on GitHub", click: () => shell.openExternal(REPO_URL) },
                 { label: "Report a Problem", click: () => shell.openExternal(`${REPO_URL}/issues`) },
+                { label: "Open Crash Log Folder", click: () => shell.openPath(app.getPath("userData")) },
                 { type: "separator" },
                 {
                     label: "About NoBS Recorder",
@@ -117,6 +179,46 @@ function buildMenu() {
 app.whenReady().then(() => {
     buildMenu();
     createWindow();
+});
+
+// The GPU process draws the window. When it dies, the page lives on and keeps
+// recording, but the window can stay blank, so Stop can't be pressed. Offer
+// Stop from here. If the page can't finish the take within a minute, crash it
+// on purpose so the window's crash handler finishes it instead.
+let gpuDialogOpen = false;
+app.on("child-process-gone", async (_e, details) => {
+    logIncident(`${details.type} process gone: ${details.reason}, exit code ${details.exitCode}` +
+        (details.name ? `, ${details.name}` : ""));
+    if (details.type !== "GPU" || gpuDialogOpen || !isRecording) return;
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    gpuDialogOpen = true;
+    const { response } = await dialog.showMessageBox(win, {
+        type: "warning",
+        title: "NoBS Recorder display crashed",
+        message: "The part of NoBS that draws the window crashed. The recording is still running.",
+        detail: "If the window is blank, Stop can't be pressed there. Stop and save from here, " +
+            "and the window reloads afterwards.",
+        buttons: ["Stop and save", "Keep recording"],
+        defaultId: 0,
+        cancelId: 1
+    });
+    gpuDialogOpen = false;
+    if (response !== 0 || win.isDestroyed()) return;
+    logIncident("chose to stop and save after the GPU process died");
+    win.webContents.send("stop-recording");
+    const deadline = Date.now() + 60000;
+    const check = setInterval(() => {
+        if (win.isDestroyed()) { clearInterval(check); return; }
+        if (takes.size === 0 && !isRecording) {
+            clearInterval(check);
+            win.webContents.reload();
+        } else if (Date.now() > deadline) {
+            clearInterval(check);
+            logIncident("the page did not finish the take within a minute; crashing it to save the take");
+            win.webContents.forcefullyCrashRenderer();
+        }
+    }, 500);
 });
 
 app.on("window-all-closed", () => {
@@ -200,7 +302,33 @@ ipcMain.handle("save-settings", async (_evt, patch) => {
 
 ipcMain.on("recording-state", (_evt, recording) => {
     isRecording = !!recording;
+    if (isRecording) scheduleTestCrash();
 });
+
+// For testing the crash handling: `npm start -- --test-crash-after=20` crashes
+// the window 20 s into each take; --test-gpu-crash-after=20 crashes the GPU
+// process instead.
+function testSwitch(name) {
+    const arg = process.argv.find(a => a.startsWith(`--${name}=`));
+    return Number(arg ? arg.split("=")[1] : app.commandLine.getSwitchValue(name)) || 0;
+}
+
+function scheduleTestCrash() {
+    const page = testSwitch("test-crash-after");
+    const gpu = testSwitch("test-gpu-crash-after");
+    if (page > 0) setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && isRecording) {
+            logIncident("test: crashing the window");
+            mainWindow.webContents.forcefullyCrashRenderer();
+        }
+    }, page * 1000);
+    if (gpu > 0) setTimeout(() => {
+        if (!isRecording) return;
+        logIncident("test: crashing the GPU process");
+        const w = new BrowserWindow({ show: false });
+        w.loadURL("chrome://gpucrash").catch(() => { }).finally(() => setTimeout(() => w.destroy(), 2000));
+    }, gpu * 1000);
+}
 
 ipcMain.on("ready-to-close", () => {
     closeApproved = true;
@@ -351,7 +479,10 @@ ipcMain.handle("take-open", async (_evt, { folder, filename }) => {
     const part = target + ".part";
     const fd = fs.openSync(part, "w");
     const id = nextTakeId++;
-    takes.set(id, { fd, part, target, bytes: 0 });
+    // The container is kept so a take can be finished here without the
+    // renderer, if the window crashes mid-take.
+    const ext = path.extname(filename).toLowerCase();
+    takes.set(id, { fd, part, target, bytes: 0, mp4: ext === ".mp4", webm: ext === ".webm" });
     return { id, path: part };
 });
 
@@ -407,7 +538,9 @@ function ffmpegCopy(from, to) {
     });
 }
 
-ipcMain.handle("take-finish", async (_evt, id, { mp4, webm }) => {
+ipcMain.handle("take-finish", async (_evt, id, { mp4, webm }) => finishTake(id, { mp4, webm }));
+
+async function finishTake(id, { mp4, webm }) {
     const take = takes.get(id);
     if (!take) throw new Error(`no open take ${id}`);
     takes.delete(id);
@@ -434,7 +567,24 @@ ipcMain.handle("take-finish", async (_evt, id, { mp4, webm }) => {
     try { fs.renameSync(take.part, take.target); }
     catch (e) { saved = take.part; fixError = (fixError ? fixError + "; " : "") + `rename failed: ${e}`; }
     return { path: saved, bytes: take.bytes, stats, fixError };
-});
+}
+
+// Finishes every take still open, for when the window has died and cannot.
+// Everything up to the crash is already on disk, one second at a time.
+async function rescueTakes() {
+    const results = [];
+    for (const [id, take] of [...takes]) {
+        try {
+            const r = await finishTake(id, { mp4: take.mp4, webm: take.webm });
+            results.push(r.path + (r.fixError ? ` (${r.fixError})` : ""));
+            logIncident(`saved take ${r.path}, ${Math.round(r.bytes / 1048576)} MB${r.fixError ? ", " + r.fixError : ""}`);
+        } catch (e) {
+            results.push(`${take.part} (could not finish: ${e})`);
+            logIncident(`could not finish take ${take.part}: ${e}`);
+        }
+    }
+    return results;
+}
 
 ipcMain.handle("write-file", async (_evt, { filePath, folder, filename, arrayBuffer }) => {
     // The renderer has no path module, so it may pass folder + filename and let us join.

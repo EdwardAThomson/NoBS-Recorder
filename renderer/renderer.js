@@ -1372,6 +1372,14 @@ window.api.onStopAndSave(() => {
     stopRecording();
 });
 
+// Stop sent from the main process after a display crash, when the window may
+// be blank and the Stop button out of reach.
+window.api.onStopRecording(() => {
+    if (!recorder || recorder.state === "inactive") return;
+    log("Stopping: the display crashed.");
+    stopRecording();
+});
+
 navigator.mediaDevices.addEventListener("devicechange", async () => {
     try {
         await listCameras();
