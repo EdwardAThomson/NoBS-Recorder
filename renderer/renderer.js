@@ -87,6 +87,17 @@ let lowRateWarned = false;
 const baseTitle = document.title;
 let recorder = null;
 let recordedChunks = [];
+// An MP4 take goes to disk a chunk a second as it records (main.js,
+// "take-open"), so a long take never sits in memory. diskQueue keeps the
+// appends in order; if one fails, the rest of the take is held in memory
+// (recordedChunks) and written at stop.
+let diskTake = null;
+let diskQueue = Promise.resolve();
+let diskFailed = false;
+let diskBytes = 0;
+// WebM can go to disk too when ffmpeg is on this machine to finish it at stop
+// (main.js, "ffmpeg-status"). Checked once at startup.
+let ffmpegAvailable = false;
 let timerInterval = null;
 let startTime = 0;
 let outputFolder = null;
@@ -329,7 +340,20 @@ function afterPaint() {
     // Cancel first: the timer below can paint too, and two live rAF handles
     // would double the loop as soon as the window comes back.
     if (animationHandle) cancelAnimationFrame(animationHandle);
-    animationHandle = requestAnimationFrame(drawLoop);
+    animationHandle = requestAnimationFrame(frameTick);
+}
+
+// The display's own pace drives the preview: 144 times a second on a fast
+// monitor. While recording that redrew the whole 4K canvas about five times for
+// every frame recorded, which made NoBS laggy and slow to stop. So while a take
+// runs, a refresh only paints when a recorded frame is due; between takes the
+// preview runs at the display's pace as before.
+function frameTick() {
+    if (paintTimer && performance.now() < nextCaptureAt - 500 / captureFps) {
+        animationHandle = requestAnimationFrame(frameTick);
+        return;
+    }
+    drawLoop();
 }
 
 function drawLoop() {
@@ -694,7 +718,13 @@ function updateFormatUi() {
 let audioGraph = null;
 
 async function ensureAudioGraph(useSysAudio) {
-    if (audioGraph) return audioGraph.track;
+    // Reuse the graph only while its track is alive. A track from a closed
+    // AudioContext never produces a sample, and MediaRecorder's MP4 muxer then
+    // waits on the audio and stops writing video after a second or two.
+    if (audioGraph && (!audioGraph.track || audioGraph.track.readyState === "live")) {
+        return audioGraph.track;
+    }
+    audioGraph = null;
     let audioTrack = null;
 
     if (micSelect.value || useSysAudio) {
@@ -821,6 +851,28 @@ async function startRecording() {
 
     const format = chosenFormat();
 
+    // An MP4 take is written to disk as it records. If the folder cannot be
+    // opened, the take is held in memory and saved at stop, as before.
+    diskTake = null;
+    diskQueue = Promise.resolve();
+    diskFailed = false;
+    diskBytes = 0;
+    const toDisk = format.key === "mp4" || (format.key === "webm" && ffmpegAvailable);
+    if (format.key === "webm" && !ffmpegAvailable) {
+        log("WebM without ffmpeg: this take is held in memory until stop, which a long take " +
+            "can outgrow. Use MP4, or install ffmpeg, for long takes.");
+    }
+    if (toDisk && outputFolder) {
+        const filename = `nobs-${new Date().toISOString().replace(/[:.]/g, "-")}.${format.ext}`;
+        try {
+            diskTake = await window.api.takeOpen({ folder: outputFolder, filename });
+            log(`Writing to ${formatPath(diskTake.path)} as it records.`);
+        } catch (e) {
+            diskTake = null;
+            log(`Could not open ${outputFolder} for writing (${e}); holding this take in memory until stop.`);
+        }
+    }
+
     // 3 Mbps suited the 720p window this was written against and starves
     // anything larger: at 3840x2088 it is about a hundredth of a bit per pixel,
     // so the file is labelled 4K and looks like a bad stream. Scale with the
@@ -836,12 +888,84 @@ async function startRecording() {
     });
 
     recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+        if (!e.data || e.data.size === 0) return;
+        const chunk = e.data;
+        if (!diskTake) { recordedChunks.push(chunk); return; }
+        const take = diskTake;
+        diskQueue = diskQueue.then(async () => {
+            if (diskFailed) { recordedChunks.push(chunk); return; }
+            try {
+                diskBytes = await window.api.takeAppend(take.id, await chunk.arrayBuffer());
+            } catch (err) {
+                diskFailed = true;
+                recordedChunks.push(chunk);
+                log(`WARNING: could not write to ${formatPath(take.path)} (${err}). ` +
+                    `Holding the rest of the take in memory until stop.`);
+            }
+        });
+    };
+
+    // MediaRecorder stops itself on an encoder or muxer error and says so only
+    // through this event; without a handler the take just came out short.
+    recorder.onerror = (e) => {
+        const err = e && e.error;
+        log(`WARNING: recorder error${err ? ` (${err.name}: ${err.message})` : ""}. ` +
+            `The take stops here.`);
     };
 
     recorder.onstop = async () => {
         try {
             const duration = Date.now() - startTime;
+
+            if (diskTake) {
+                // Already on disk: write anything held back, then fix the header
+                // and add the seek index in place. Nothing big is read back.
+                const take = diskTake;
+                diskTake = null;
+                await diskQueue;
+                if (recordedChunks.length) {
+                    try {
+                        for (const chunk of recordedChunks) {
+                            diskBytes = await window.api.takeAppend(take.id, await chunk.arrayBuffer());
+                        }
+                        recordedChunks = [];
+                        log("Wrote the part of the take held in memory.");
+                    } catch (err) {
+                        log(`WARNING: could not write the end of the take (${err}). ` +
+                            `The file holds everything up to the first failed write.`);
+                    }
+                }
+                log("Finalising container...");
+                const res = await window.api.takeFinish(take.id, {
+                    mp4: format.key === "mp4",
+                    webm: format.key === "webm"
+                });
+                const st = res.stats;
+                if (res.fixError) log(`Container fix error: ${res.fixError}`);
+                if (res.remuxed) log("Container: finished by ffmpeg (stream copy, no re-encode).");
+                if (st && !st.skipped) {
+                    const wallSeconds = duration / 1000;
+                    const video = st.tracks.find(t => t.handler === "vide");
+                    const sound = st.tracks.find(t => t.handler === "soun");
+                    log(`Container: ${st.moofs} fragments, ${(st.seconds || 0).toFixed(1)}s` +
+                        `${st.patched.length ? ", durations corrected" : ""}` +
+                        `${st.addedMfra ? ", seek index added" : ""}.`);
+                    if (wallSeconds > 3 && (!video || video.seconds < wallSeconds / 2)) {
+                        log(`WARNING: only ${(video ? video.seconds : 0).toFixed(1)}s of video over ` +
+                            `${wallSeconds.toFixed(1)}s of recording ` +
+                            `(${paintCount} paints, ${captureCount} frames offered).`);
+                    }
+                    if (audioTrack && wallSeconds > 3 && (!sound || sound.seconds < wallSeconds / 2)) {
+                        log(`WARNING: only ${(sound ? sound.seconds : 0).toFixed(1)}s of sound over ` +
+                            `${wallSeconds.toFixed(1)}s of recording.`);
+                    }
+                } else if (st && st.skipped) {
+                    log(`Container left as recorded (${st.skipped}); it still plays in most players.`);
+                }
+                log(`Saved: ${res.path} (${(res.bytes / 1e6).toFixed(0)} MB)`);
+                return;
+            }
+
             let blob = new Blob(recordedChunks, { type: recorder.mimeType || format.mimeType || "video/webm" });
 
             try {
@@ -931,7 +1055,9 @@ async function startRecording() {
     // and the file arrives with mvhd duration 0 and no mfra index, so Media
     // Foundation can show neither a length nor a scrub position. Costs nothing
     // to avoid: the chunks are accumulated and written at stop either way.
-    if (format.key === "mp4") recorder.start(); else recorder.start(1000);
+    // A take going to disk is fragmented anyway, and mp4-finalise.js adds the
+    // index and durations at stop, so it can take chunks like WebM does.
+    if (format.key === "mp4" && !diskTake) recorder.start(); else recorder.start(1000);
     window.api.setRecordingState(true);
 
     startBtn.disabled = true;
@@ -1026,6 +1152,11 @@ function stopRecording() {
 function releaseAudioChain() {
     stopStream(micStream);
     micStream = null;
+
+    // The graph's track dies with the context below, so the next take must
+    // build a new one. Leaving this set made every take after the first come
+    // out as a second or two of video and no sound.
+    audioGraph = null;
 
     if (audioCtx) {
         audioCtx.close();
@@ -1373,6 +1504,15 @@ formatSelect.addEventListener("change", async () => {
             liveUrlInput.value = settings.liveUrl;
         }
         updateFormatUi();
+        try {
+            const ff = await window.api.ffmpegStatus();
+            ffmpegAvailable = !!(ff && ff.found);
+            log(ffmpegAvailable
+                ? `ffmpeg found (${ff.version}): WebM takes go to disk as they record.`
+                : "ffmpeg not found: WebM takes are held in memory until stop. MP4 is unaffected.");
+        } catch (e) {
+            log(`ffmpeg check failed: ${String(e)}`);
+        }
         const resolved = await window.api.resolveOutputFolder();
         applyOutputFolder(resolved.folder, resolved.isDefault);
         if (resolved.rejected) {

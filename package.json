@@ -32,6 +32,7 @@
       "main.js",
       "preload.js",
       "rtmp-client.js",
+      "mp4-finalise.js",
       "renderer/**/*"
     ],
     "win": {

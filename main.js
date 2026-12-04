@@ -3,6 +3,8 @@ const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { RtmpPublisher } = require("./rtmp-client");
+const { finalise } = require("./mp4-finalise");
+const { spawn, spawnSync } = require("child_process");
 
 // Chromium's setuid sandbox commonly fails on Linux desktops; Windows/macOS keep it on.
 if (process.platform === "linux") app.commandLine.appendSwitch("no-sandbox");
@@ -296,6 +298,105 @@ ipcMain.handle("choose-save-path", async () => {
         console.error("IPC: choose-save-path error:", e);
         throw e;
     }
+});
+
+// Takes written to disk while they record (mp4-finalise.js says why). The
+// renderer opens a take, appends each second's chunk as MediaRecorder hands it
+// over, and finishes it at stop. The file is "<name>.part" until then, so a take
+// cut off by a crash is easy to spot, and still holds everything up to the
+// crash: `node mp4-finalise.js FILE --apply` finishes it by hand.
+const takes = new Map();
+let nextTakeId = 1;
+
+ipcMain.handle("take-open", async (_evt, { folder, filename }) => {
+    fs.mkdirSync(folder, { recursive: true });
+    const target = path.join(folder, filename);
+    const part = target + ".part";
+    const fd = fs.openSync(part, "w");
+    const id = nextTakeId++;
+    takes.set(id, { fd, part, target, bytes: 0 });
+    return { id, path: part };
+});
+
+ipcMain.handle("take-append", async (_evt, id, arrayBuffer) => {
+    const take = takes.get(id);
+    if (!take) throw new Error(`no open take ${id}`);
+    const buf = Buffer.from(arrayBuffer);
+    let done = 0;
+    while (done < buf.length) {
+        done += fs.writeSync(take.fd, buf, done, buf.length - done, take.bytes + done);
+    }
+    take.bytes += buf.length;
+    return take.bytes;
+});
+
+// ffmpeg, if this machine has it: settings.ffmpegPath, or "ffmpeg" on the PATH.
+// NoBS does not ship it. With it, a WebM take is finished by a stream copy
+// (no re-encode) that writes the duration and seek index MediaRecorder leaves
+// out, reading the take from disk as it goes. Without it, WebM takes are held
+// in memory and repaired at stop as before, which long takes can outgrow.
+let ffmpegInfo = null;
+
+function findFfmpeg() {
+    if (ffmpegInfo) return ffmpegInfo;
+    const configured = readSettings().ffmpegPath;
+    for (const candidate of [configured, "ffmpeg"].filter(Boolean)) {
+        try {
+            const r = spawnSync(candidate, ["-hide_banner", "-version"], { encoding: "utf-8", timeout: 5000, windowsHide: true });
+            if (r.status === 0) {
+                ffmpegInfo = { found: true, path: candidate, version: (r.stdout.split("\n")[0] || "").trim() };
+                return ffmpegInfo;
+            }
+        } catch { /* not this one */ }
+    }
+    ffmpegInfo = { found: false };
+    return ffmpegInfo;
+}
+
+ipcMain.handle("ffmpeg-status", async () => findFfmpeg());
+
+// Copies the streams of `from` into a finished file at `to`. Resolves with
+// ffmpeg's error text on failure, or null on success.
+function ffmpegCopy(from, to) {
+    return new Promise((resolve) => {
+        const ff = findFfmpeg();
+        if (!ff.found) { resolve("ffmpeg not found"); return; }
+        let err = "";
+        const p = spawn(ff.path, ["-hide_banner", "-v", "error", "-y", "-i", from, "-c", "copy", to],
+            { windowsHide: true });
+        p.stderr.on("data", (d) => { if (err.length < 4000) err += d; });
+        p.on("error", (e) => resolve(String(e)));
+        p.on("close", (code) => resolve(code === 0 ? null : (err.trim() || `ffmpeg exited with ${code}`)));
+    });
+}
+
+ipcMain.handle("take-finish", async (_evt, id, { mp4, webm }) => {
+    const take = takes.get(id);
+    if (!take) throw new Error(`no open take ${id}`);
+    takes.delete(id);
+    fs.closeSync(take.fd);
+    let stats = null;
+    let fixError = null;
+    if (mp4) {
+        try { stats = finalise(take.part, { apply: true }); }
+        catch (e) { fixError = String(e); }
+    }
+    if (webm) {
+        // The copy goes to the final name; the raw take is removed only once
+        // the copy has succeeded, so a failed copy still leaves the recording.
+        const failed = await ffmpegCopy(take.part, take.target);
+        if (!failed) {
+            try { fs.unlinkSync(take.part); } catch { }
+            return { path: take.target, bytes: take.bytes, stats: null, remuxed: true, fixError: null };
+        }
+        try { fs.unlinkSync(take.target); } catch { }
+        fixError = `ffmpeg copy failed: ${failed}`;
+    }
+    // A failed rename keeps the recording under its .part name rather than lose it.
+    let saved = take.target;
+    try { fs.renameSync(take.part, take.target); }
+    catch (e) { saved = take.part; fixError = (fixError ? fixError + "; " : "") + `rename failed: ${e}`; }
+    return { path: saved, bytes: take.bytes, stats, fixError };
 });
 
 ipcMain.handle("write-file", async (_evt, { filePath, folder, filename, arrayBuffer }) => {

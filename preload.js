@@ -11,6 +11,11 @@ contextBridge.exposeInMainWorld("api", {
     readyToClose: () => ipcRenderer.send("ready-to-close"),
     chooseImage: () => ipcRenderer.invoke("choose-image"),
     writeFile: (args) => ipcRenderer.invoke("write-file", args),
+    // A take written to disk as it records (see main.js, "take-open").
+    takeOpen: (args) => ipcRenderer.invoke("take-open", args),
+    takeAppend: (id, arrayBuffer) => ipcRenderer.invoke("take-append", id, arrayBuffer),
+    takeFinish: (id, opts) => ipcRenderer.invoke("take-finish", id, opts),
+    ffmpegStatus: () => ipcRenderer.invoke("ffmpeg-status"),
     getSettings: () => ipcRenderer.invoke("get-settings"),
     saveSettings: (settings) => ipcRenderer.invoke("save-settings", settings),
     getHomePath: () => ipcRenderer.invoke("get-home-path"),
