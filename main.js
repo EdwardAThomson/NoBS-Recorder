@@ -7,6 +7,19 @@ const { RtmpPublisher } = require("./rtmp-client");
 // Chromium's setuid sandbox commonly fails on Linux desktops; Windows/macOS keep it on.
 if (process.platform === "linux") app.commandLine.appendSwitch("no-sandbox");
 
+// Windows marks a fully covered window as occluded and Chromium then stops
+// painting it. The preview canvas is what feeds captureStream, so a take made
+// while something covers NoBS - a browser gone fullscreen, say - records a
+// second or two and then nothing, while the app still reports success.
+// webPreferences.backgroundThrottling:false does not cover native occlusion.
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+// A minimised window is not occluded, it is backgrounded, and Chromium then
+// runs its timers once a second. The paint timer is what feeds the recording,
+// so a 32-minute take made with NoBS minimised came out at exactly 1 fps.
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+
 let mainWindow = null;
 // Mirrors the renderer's recorder state so the close handler, which cannot wait
 // on an async round trip, already knows the answer.
@@ -49,6 +62,8 @@ function createWindow() {
     });
 
     mainWindow = win;
+    // Belt and braces with the webPreferences flag and the switches above.
+    win.webContents.setBackgroundThrottling(false);
 
     win.on("close", (e) => {
         if (closeApproved || !isRecording) return;

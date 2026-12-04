@@ -59,6 +59,32 @@ let displayVideo = null;
 let camVideo = null;
 
 let animationHandle = null;
+// Driving the canvas capture by hand. requestAnimationFrame stops in a window
+// Chromium has decided not to paint, and automatic canvas capture rides on the
+// same compositor, so a take made behind a fullscreen window recorded a handful
+// of frames and then nothing. Timers keep running, so while recording we paint
+// from a timer as well and push each frame into the capture track ourselves.
+let paintTimer = null;
+let captureTrack = null;
+let captureFps = 30;
+let lastPaintAt = 0;
+// When the next frame is due, on a fixed schedule at captureFps. Measuring
+// "a full frame since the last one" instead lost frames whenever the timer
+// ticked coarsely: Windows fires a background timer about every 15.6 ms, so a
+// tick at 31 ms was too early for a 33 ms frame and the next came at 47 ms,
+// and a minimised take ran at about 23 fps with uneven spacing.
+let nextCaptureAt = 0;
+let paintCount = 0;
+let captureCount = 0;
+// Watching the real frame rate while recording. A take made with NoBS
+// minimised came out at 1 fps and nothing said so until the editor; now the
+// rate is checked every few seconds and a slump is flagged at once, in the
+// log, in the window title (which shows on the taskbar) and as a notification.
+const RATE_WINDOW_MS = 5000;
+let rateCount = 0;
+let rateAt = 0;
+let lowRateWarned = false;
+const baseTitle = document.title;
 let recorder = null;
 let recordedChunks = [];
 let timerInterval = null;
@@ -281,6 +307,28 @@ function afterPaint() {
     if (window.liveStream && window.liveStream.isLive()) {
         window.liveStream.pushFrame(canvas, performance.now());
     }
+
+    const now = performance.now();
+    lastPaintAt = now;
+    paintCount++;
+
+    // captureStream(0) hands over nothing until asked, which is what keeps a
+    // recording alive while this window is not being composited.
+    // Take the frame on the tick nearest its slot, then move the slot on by
+    // one period. A long stall does not leave a backlog to burst through.
+    const period = 1000 / captureFps;
+    if (captureTrack && now >= nextCaptureAt - period / 2) {
+        nextCaptureAt += period;
+        if (nextCaptureAt < now) nextCaptureAt = now + period;
+        try {
+            captureTrack.requestFrame();
+            captureCount++;
+        } catch { }
+    }
+
+    // Cancel first: the timer below can paint too, and two live rAF handles
+    // would double the loop as soon as the window comes back.
+    if (animationHandle) cancelAnimationFrame(animationHandle);
     animationHandle = requestAnimationFrame(drawLoop);
 }
 
@@ -429,6 +477,14 @@ async function acquireDesktopStream(sourceId) {
         log("System audio track found.");
         // We keep it in a separate stream/variable so we can mix it later
         sysAudioStream = new MediaStream(audioTracks);
+        // Only the video track had an ended handler, so a loopback track that
+        // died under us went unnoticed and the next take came out silently with
+        // no audio at all.
+        audioTracks[0].addEventListener("ended", () => {
+            log("System audio track ended; re-pick the source to record sound again.");
+            sysAudioStream = null;
+            updateSysAudioUi();
+        });
     } else {
         log("No system audio track.");
         sysAudioStream = null;
@@ -739,7 +795,20 @@ async function startRecording() {
 
     let audioTrack = await ensureAudioGraph(useSysAudio);
 
-    const canvasStream = canvas.captureStream(fps);
+    // 0 means "only the frames I ask for". Automatic capture is tied to the
+    // compositor, which stops for a window Chromium is not painting.
+    const canvasStream = canvas.captureStream(0);
+    captureFps = fps;
+    captureTrack = canvasStream.getVideoTracks()[0] || null;
+    nextCaptureAt = 0;
+    paintCount = 0;
+    captureCount = 0;
+    if (paintTimer) clearInterval(paintTimer);
+    // Paint only when a frame is due (the same test afterPaint makes), and
+    // tick finely enough that a due frame is never more than a tick late.
+    paintTimer = setInterval(() => {
+        if (performance.now() >= nextCaptureAt - 500 / captureFps) drawLoop();
+    }, Math.max(4, Math.round(1000 / fps / 4)));
 
     // Mix tracks: Canvas Video + Processed Audio (if any)
     const combinedTracks = [
@@ -752,9 +821,18 @@ async function startRecording() {
 
     const format = chosenFormat();
 
+    // 3 Mbps suited the 720p window this was written against and starves
+    // anything larger: at 3840x2088 it is about a hundredth of a bit per pixel,
+    // so the file is labelled 4K and looks like a bad stream. Scale with the
+    // picture. About 0.1 bits per pixel per frame holds up for screen capture
+    // of moving video, which is the hard case; a still desktop costs far less
+    // because the encoder spends nothing on frames that do not change.
+    const pixelRate = canvas.width * canvas.height * fps;
+    const videoBitsPerSecond = Math.min(50_000_000, Math.max(3_000_000, Math.round(pixelRate * 0.1)));
+
     recorder = new MediaRecorder(combinedStream, {
         mimeType: format.mimeType,
-        videoBitsPerSecond: 3_000_000
+        videoBitsPerSecond
     });
 
     recorder.ondataavailable = (e) => {
@@ -784,6 +862,17 @@ async function startRecording() {
                     if (fixed.stats && fixed.stats.patched) {
                         const first = fixed.stats.details[0];
                         log(`Container: media duration corrected to ${first.seconds.toFixed(1)}s.`);
+                        // A take far shorter than the time it ran means the canvas
+                        // stopped handing frames to the recorder part way through.
+                        // Say so now: this used to save quietly and only look wrong
+                        // later, in the editor.
+                        const wallSeconds = duration / 1000;
+                        if (wallSeconds > 3 && first.seconds < wallSeconds / 2) {
+                            log(`WARNING: only ${first.seconds.toFixed(1)}s captured over ` +
+                                `${wallSeconds.toFixed(1)}s of recording ` +
+                                `(${paintCount} paints, ${captureCount} frames offered). ` +
+                                `Keep the NoBS window visible while recording.`);
+                        }
                     } else {
                         log(`Container: MP4 needed no duration fix.`);
                     }
@@ -850,7 +939,8 @@ async function startRecording() {
     chooseWindowBtn.disabled = true;
     chooseScreenBtn.disabled = true;
 
-    log(`Recording started (${format.mimeType || "default"} @ ${fps}fps).`);
+    log(`Recording started (${format.mimeType || "default"} @ ${fps}fps, ` +
+        `${canvas.width}x${canvas.height}, ${(videoBitsPerSecond / 1e6).toFixed(1)} Mbps).`);
 
     // Start Visual Timer
     recordingStatus.classList.remove("hidden");
@@ -862,7 +952,35 @@ async function startRecording() {
         const m = Math.floor(totalSecs / 60).toString().padStart(2, "0");
         const s = (totalSecs % 60).toString().padStart(2, "0");
         recTimer.textContent = `${m}:${s}`;
+        watchCaptureRate();
     }, 1000);
+}
+
+// Compare the frames actually offered over the last few seconds with the
+// target. Below half is a slump worth shouting about; back above 80% clears it.
+function watchCaptureRate() {
+    const now = performance.now();
+    if (!rateAt) { rateAt = now; rateCount = captureCount; return; }
+    if (now - rateAt < RATE_WINDOW_MS) return;
+    const rate = ((captureCount - rateCount) * 1000) / (now - rateAt);
+    rateAt = now;
+    rateCount = captureCount;
+    if (rate < captureFps / 2 && !lowRateWarned) {
+        lowRateWarned = true;
+        const shown = rate.toFixed(1);
+        log(`WARNING: recording at ${shown} fps, not ${captureFps}. ` +
+            `Is the NoBS window minimised? Restore it and leave it behind what you are recording.`);
+        document.title = `⚠ ${shown} fps - ${baseTitle}`;
+        try {
+            new Notification("NoBS is recording at " + shown + " fps", {
+                body: "Is the NoBS window minimised? Restore it and leave it behind what you are recording."
+            });
+        } catch { }
+    } else if (lowRateWarned && rate >= captureFps * 0.8) {
+        lowRateWarned = false;
+        log(`Frame rate back to ${rate.toFixed(1)} fps.`);
+        document.title = baseTitle;
+    }
 }
 
 function stopRecording() {
@@ -878,6 +996,23 @@ function stopRecording() {
     chooseScreenBtn.disabled = false;
 
     log("Recording stopped.");
+    // The take's real frame rate, so a slump is on record even if the live
+    // warning was missed.
+    const elapsed = (Date.now() - startTime) / 1000;
+    if (elapsed > 0) {
+        const rate = captureCount / elapsed;
+        log(`Frames: ${captureCount} over ${elapsed.toFixed(1)}s = ${rate.toFixed(1)} fps ` +
+            `(target ${captureFps}).`);
+        if (elapsed > 3 && rate < captureFps / 2) {
+            log(`WARNING: this take averaged ${rate.toFixed(1)} fps. ` +
+                `Keep the NoBS window open (not minimised) while recording.`);
+        }
+    }
+    document.title = baseTitle;
+    lowRateWarned = false;
+    rateAt = 0;
+    if (paintTimer) { clearInterval(paintTimer); paintTimer = null; }
+    captureTrack = null;
 
     // The mic and the AudioContext used to be torn down right here, a line
     // after recorder.stop(). The destination node they feed is a live track in
